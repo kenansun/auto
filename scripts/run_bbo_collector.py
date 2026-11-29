@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Unified GCP Tokyo CEX Market Data Hub (`alphaloop-bbo` -> `md-hub`, STD-32/34/40/47).
 
-Streams real-time public WebSocket BBO from Binance (UM Perp + Spot `USDCUSDT`/`BTCUSDT`)
-and OKX (SWAP `bbo-tbt` with live `ctVal` conversion) plus 20s REST BBO/Funding/1h Candles
+Streams real-time public WebSocket BBO from Binance (UM Perp `@depth5@100ms` + Spot `USDCUSDT`/`BTCUSDT`)
+and OKX (SWAP `bbo-tbt` BTC + `books5` 100ms alts with live `ctVal` conversion) plus 20s REST BBO/Funding/1h Candles
 from Gate/Hyperliquid/Lighter into:
-1. Hot layer: atomic `/dev/shm/md_hub/latest.json` (50ms refresh, <0.5ms read, zero disk I/O).
-2. Warm layer: backward-compatible SQLite WAL (`bbo_ticks`, `funding_rates`, `candles_1h`)
-   with 7-day batched rolling pruning and 64MB WAL cap.
+1. Hot layer: atomic `/dev/shm/md_hub/latest.json` (100ms incremental dirty-fragment refresh, <0.5ms read, zero disk I/O).
+2. Warm layer: backward-compatible SQLite WAL (`bbo_ticks`, `funding_rates`, `candles_1h`, 500ms batch drain)
+   with 7-day indexed async rolling pruning (`idx_bbo_ts`) and 64MB WAL cap.
 
 Use `--duration-minutes 0` for always-on systemd execution with graceful SIGINT/SIGTERM stop.
 """

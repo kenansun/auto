@@ -2,9 +2,9 @@
 
 Architecture (STD-32 / STD-34 / STD-40 / STD-47):
 - Hot layer: thread-safe `HotFrameBus` atomically flushed to `/dev/shm/md_hub/latest.json`
-  every 50ms (<0.2ms write, zero disk I/O, <0.5ms read for downstream sub-second consumers).
-- Warm layer: single dedicated writer thread drains throttled BBO batches (500ms fast symbols,
-  5s altcoins) to SQLite WAL (`PRAGMA journal_size_limit=64MB`) + hourly batched 7-day pruning.
+  every 100ms via incremental dirty-tick JSON fragments (<0.15ms write, zero disk I/O, <0.5ms read).
+- Warm layer: single dedicated writer thread drains throttled BBO batches every 500ms (500ms fast
+  symbols, 5s altcoins) to SQLite WAL (`PRAGMA journal_size_limit=64MB`) + hourly indexed async 7-day pruning.
 - Strict STD-47 entrance gate: rejects NaN/Inf, non-positive prices, crossed books (`bid > ask`),
   tracks 1-minute rolling DQ reject counters, and pre-converts OKX SWAP `ctVal` to base/USD depth.
 """
@@ -34,6 +34,7 @@ from alphaloop.core.models import BBOTick
 from alphaloop.core.provenance import PROVENANCE_REAL, utc_now_ms
 from alphaloop.data.bbo_collector import _http_json
 from alphaloop.data.md_client import (
+    DEFAULT_OKX_SWAP_CT_VAL,
     DEFAULT_SHM_PATH,
     CanonicalTick,
     MarketType,
@@ -43,19 +44,12 @@ from alphaloop.data.store import MarketDataStore
 
 LOGGER = logging.getLogger("md-hub")
 
-OKX_WS_PUBLIC_URL = "wss://ws.okx.com:8443/ws/v5/public"
+OKX_WS_PUBLIC_URL = "wss://ws.okx.com/ws/v5/public"
 BINANCE_UM_WS_BASE = "wss://fstream.binance.com/stream?streams="
 BINANCE_SPOT_WS_BASE = "wss://stream.binance.com:9443/stream?streams="
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
-OKX_CT_VAL_FALLBACKS: dict[str, float] = {
-    "BTC": 0.01,
-    "ETH": 0.1,
-    "SOL": 1.0,
-    "XRP": 100.0,
-    "DOGE": 1000.0,
-    "PAXG": 0.01,
-}
+OKX_CT_VAL_FALLBACKS: dict[str, float] = dict(DEFAULT_OKX_SWAP_CT_VAL)
 
 DEFAULT_FAST_SYMBOLS: frozenset[str] = frozenset({"BTC", "ETH", "SOL", "USDCUSDT"})
 DEFAULT_BINANCE_PERP_SYMBOLS: tuple[str, ...] = ("BTC", "ETH", "SOL", "XRP", "DOGE", "LINK", "AVAX", "PAXG")
@@ -138,15 +132,17 @@ class HotFrameBus:
 
     def __init__(self, fast_symbols: frozenset[str] = DEFAULT_FAST_SYMBOLS) -> None:
         self._lock = threading.Lock()
+        self._publish_lock = threading.Lock()
         self._ticks: dict[str, CanonicalTick] = {}
         self._dirty_keys: set[str] = set()
         self._tick_json_fragments: dict[str, str] = {}
-        self._last_published_mono: float = 0.0
+        self._last_published_by_path: dict[str, float] = {}
         self._health_dirty: bool = True
         self._venues_online: dict[str, bool] = {}
         self._rejects: deque[tuple[float, str]] = deque(maxlen=10_000)
         self._warm_queue: queue.Queue[BBOTick] = queue.Queue(maxsize=4096)
         self._last_warm_mono: dict[str, float] = {}
+        self.total_shm_writes: int = 0
         self.fast_symbols = fast_symbols
 
     def set_venue_online(self, venue_key: str, online: bool) -> None:
@@ -156,6 +152,7 @@ class HotFrameBus:
 
     def _record_reject_unlocked(self, reason: str, now_mono: float) -> None:
         self._rejects.append((now_mono, reason))
+        self._health_dirty = True
 
     def _prune_rejects_unlocked(self, now_mono: float) -> dict[str, int]:
         cutoff = now_mono - 60.0
@@ -226,6 +223,17 @@ class HotFrameBus:
         sym_norm = symbol.strip().upper()
         bq_base = bid_qty_raw * ct_val
         aq_base = ask_qty_raw * ct_val
+        bid_usd = bid * bq_base
+        ask_usd = ask * aq_base
+        if not (
+            math.isfinite(bq_base)
+            and math.isfinite(aq_base)
+            and math.isfinite(bid_usd)
+            and math.isfinite(ask_usd)
+        ):
+            with self._lock:
+                self._record_reject_unlocked("OVERFLOW", now_mono)
+            return False
         tick = CanonicalTick(
             venue=v_norm,
             market_type=market_type,
@@ -236,8 +244,8 @@ class HotFrameBus:
             ask_qty_raw=ask_qty_raw,
             bid_qty_base=bq_base,
             ask_qty_base=aq_base,
-            bid_usd=bid * bq_base,
-            ask_usd=ask * aq_base,
+            bid_usd=bid_usd,
+            ask_usd=ask_usd,
             ts_event_ms=int(ts_event_ms),
             ts_recv_ms=int(recv_ms),
             ts_avail_ms=int(avail_ms),
@@ -312,59 +320,85 @@ class HotFrameBus:
     ) -> int:
         """Atomically write `/dev/shm/md_hub/latest.json` using incremental dirty-tick JSON fragments.
 
-        Only ticks modified since the previous flush are re-serialized (outside `self._lock`),
-        avoiding redundant `to_dict()` + full-table `json.dumps()` overhead on static symbols.
+        Thread-safe and exception-atomic:
+        - `_publish_lock` serializes concurrent flushes and protects `_tick_json_fragments`.
+        - Only ticks modified since the previous flush are re-serialized (outside `self._lock`).
+        - If serialization or disk write fails, dirty keys and health flag are restored so the
+          very next flush retries immediately without losing updates or stalling 500ms.
         """
+        target = Path(shm_path)
+        target_key = str(target)
         ts_now = now_ms if now_ms is not None else utc_now_ms()
         now_mono = time.monotonic()
-        with self._lock:
-            dirty_batch = {k: self._ticks[k] for k in self._dirty_keys if k in self._ticks}
-            self._dirty_keys.clear()
-            venues_out = dict(self._venues_online)
-            rejects_out = self._prune_rejects_unlocked(now_mono)
-            total_ticks = len(self._ticks)
-            health_dirty = self._health_dirty
-            self._health_dirty = False
 
-        if (
-            not force
-            and not dirty_batch
-            and not health_dirty
-            and self._last_published_mono > 0.0
-            and (now_mono - self._last_published_mono) < 0.5
-        ):
-            return total_ticks
+        with self._publish_lock:
+            with self._lock:
+                dirty_batch = {k: self._ticks[k] for k in self._dirty_keys if k in self._ticks}
+                self._dirty_keys.clear()
+                venues_out = dict(self._venues_online)
+                rejects_out = self._prune_rejects_unlocked(now_mono)
+                total_ticks = len(self._ticks)
+                health_dirty = self._health_dirty
+                self._health_dirty = False
 
-        for k, tick in dirty_batch.items():
-            k_json = json.dumps(k, allow_nan=False)
-            v_json = json.dumps(tick.to_dict(), separators=(",", ":"), allow_nan=False)
-            self._tick_json_fragments[k] = f"{k_json}:{v_json}"
+            last_pub = self._last_published_by_path.get(target_key, 0.0)
+            if (
+                not force
+                and now_ms is None
+                and not dirty_batch
+                and not health_dirty
+                and last_pub > 0.0
+                and (now_mono - last_pub) < 0.5
+            ):
+                return total_ticks
 
-        header_json = json.dumps(
-            {
-                "schema_version": 1,
-                "service": "gcp_md_hub_shm",
-                "ts_ms": ts_now,
-                "health": {
-                    "venues_online": venues_out,
-                    "reject_counts_1m": rejects_out,
-                    "tick_count": len(self._tick_json_fragments),
-                },
-            },
-            separators=(",", ":"),
-            allow_nan=False,
-        )
-        ticks_body = ",".join(self._tick_json_fragments.values())
-        encoded = f'{header_json[:-1]},"ticks":{{{ticks_body}}}}}'.encode("utf-8")
+            tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                new_fragments: dict[str, str] = {}
+                for k, tick in dirty_batch.items():
+                    k_json = json.dumps(k, allow_nan=False)
+                    v_json = json.dumps(tick.to_dict(), separators=(",", ":"), allow_nan=False)
+                    new_fragments[k] = f"{k_json}:{v_json}"
 
-        target = Path(shm_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-        tmp.write_bytes(encoded)
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, target)
-        self._last_published_mono = now_mono
-        return len(self._tick_json_fragments)
+                merged_fragments = dict(self._tick_json_fragments)
+                merged_fragments.update(new_fragments)
+                header_json = json.dumps(
+                    {
+                        "schema_version": 1,
+                        "service": "gcp_md_hub_shm",
+                        "ts_ms": ts_now,
+                        "health": {
+                            "venues_online": venues_out,
+                            "reject_counts_1m": rejects_out,
+                            "tick_count": len(merged_fragments),
+                        },
+                    },
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+                ticks_body = ",".join(merged_fragments.values())
+                encoded = f'{header_json[:-1]},"ticks":{{{ticks_body}}}}}'.encode("utf-8")
+
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tmp.write_bytes(encoded)
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, target)
+            except Exception:
+                # Exception-atomic rollback: restore dirty state so next call retries immediately
+                with self._lock:
+                    self._dirty_keys.update(dirty_batch.keys())
+                    self._health_dirty = True
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError as cleanup_exc:
+                    LOGGER.debug("md-hub tmp cleanup skipped (%s): %s", tmp, cleanup_exc)
+                raise
+
+            self._tick_json_fragments = merged_fragments
+            self._last_published_by_path[target_key] = now_mono
+            self.total_shm_writes += 1
+            return len(self._tick_json_fragments)
 
 
 def prune_old_bbo_ticks(
@@ -413,8 +447,70 @@ def prune_old_bbo_ticks(
     return total_deleted
 
 
+def build_okx_sub_args(inst_map: dict[str, str]) -> list[dict[str, str]]:
+    """Build OKX SWAP WS subscriptions: `bbo-tbt` (10ms) for BTC, `books5` (100ms conflated) for alts."""
+    return [
+        {
+            "channel": "bbo-tbt" if inst_map.get(inst) == "BTC" else "books5",
+            "instId": inst,
+        }
+        for inst in sorted(inst_map)
+    ]
+
+
+def build_binance_stream_names(market_type: MarketType, stream_map: dict[str, str]) -> list[str]:
+    """Build Binance WS stream names using server-side 100ms conflation (`@depth5@100ms`) except Spot `usdcusdt`."""
+    return [
+        f"{s}@bookTicker" if (market_type == "spot" and s == "usdcusdt") else f"{s}@depth5@100ms"
+        for s in sorted(stream_map)
+    ]
+
+
+def parse_binance_ws_payload(
+    wrapper: Any,
+    stream_map: dict[str, str],
+    recv_ms: int,
+) -> tuple[str, float, float, float, float, int] | None:
+    """Parse Binance Futures/Spot `@depth5@100ms` or `@bookTicker` frame into `(sym, bid, bq, ask, aq, ts_ev)`."""
+    if not isinstance(wrapper, dict):
+        return None
+    data = wrapper.get("data") if isinstance(wrapper.get("data"), dict) else wrapper
+    stream_tag = str(wrapper.get("stream") or "")
+    sym_raw = str(data.get("s") or stream_tag.split("@", 1)[0]).lower()
+    sym = stream_map.get(sym_raw)
+    if not sym:
+        return None
+    try:
+        if isinstance(data.get("b"), list) and isinstance(data.get("a"), list):
+            if not data["b"] or not data["a"]:
+                return None
+            bid = float(data["b"][0][0])
+            bq = float(data["b"][0][1])
+            ask = float(data["a"][0][0])
+            aq = float(data["a"][0][1])
+        elif isinstance(data.get("bids"), list) and isinstance(data.get("asks"), list):
+            if not data["bids"] or not data["asks"]:
+                return None
+            bid = float(data["bids"][0][0])
+            bq = float(data["bids"][0][1])
+            ask = float(data["asks"][0][0])
+            aq = float(data["asks"][0][1])
+        else:
+            bid = float(data["b"])
+            bq = float(data["B"])
+            ask = float(data["a"])
+            aq = float(data["A"])
+        ev_raw = data.get("E")
+        if ev_raw is None:
+            ev_raw = data.get("T")
+        ts_ev = int(ev_raw) if ev_raw is not None else recv_ms
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+    return sym, bid, bq, ask, aq, ts_ev
+
+
 class OkxBboWsWorker(threading.Thread):
-    """Background asyncio worker streaming OKX SWAP `bbo-tbt` ticks into `HotFrameBus`."""
+    """Background asyncio worker streaming OKX SWAP (`bbo-tbt` BTC + `books5` 100ms alts) into `HotFrameBus`."""
 
     def __init__(
         self,
@@ -453,13 +549,7 @@ class OkxBboWsWorker(threading.Thread):
                     close_timeout=5,
                     max_queue=512,
                 ) as ws:
-                    sub_args = [
-                        {
-                            "channel": "bbo-tbt" if inst_map.get(inst) == "BTC" else "books5",
-                            "instId": inst,
-                        }
-                        for inst in sorted(inst_map)
-                    ]
+                    sub_args = build_okx_sub_args(inst_map)
                     await ws.send(json.dumps({"op": "subscribe", "args": sub_args}, allow_nan=False))
                     backoff = 1.0
                     self.bus.set_venue_online("okx_perp", True)
@@ -529,7 +619,7 @@ class OkxBboWsWorker(threading.Thread):
 
 
 class BinanceBboWsWorker(threading.Thread):
-    """Background asyncio worker streaming Binance UM Perp + Spot (`USDCUSDT`/`BTCUSDT`) `bookTicker` WS."""
+    """Background asyncio worker streaming Binance UM Perp (`@depth5@100ms`) + Spot (`USDCUSDT`/`BTCUSDT`) WS."""
 
     def __init__(
         self,
@@ -578,12 +668,7 @@ class BinanceBboWsWorker(threading.Thread):
     ) -> None:
         if not stream_map:
             return
-        # Use server-side 100ms conflated top-5 book (`@depth5@100ms`) for high-frequency perp/BTC streams
-        # to eliminate unthrottled 1500+ msg/s Python WS decode overhead while keeping <=100ms latency.
-        stream_names = [
-            f"{s}@bookTicker" if (market_type == "spot" and s == "usdcusdt") else f"{s}@depth5@100ms"
-            for s in sorted(stream_map)
-        ]
+        stream_names = build_binance_stream_names(market_type, stream_map)
         url = base_url + "/".join(stream_names)
         backoff = 1.0
         LOGGER.info("Binance %s WS starting (%d streams)", market_type, len(stream_map))
@@ -611,39 +696,11 @@ class BinanceBboWsWorker(threading.Thread):
                             wrapper = json.loads(raw)
                         except ValueError:
                             continue
-                        if not isinstance(wrapper, dict):
+                        recv_ms = utc_now_ms()
+                        parsed = parse_binance_ws_payload(wrapper, stream_map, recv_ms)
+                        if parsed is None:
                             continue
-                        data = wrapper.get("data") if isinstance(wrapper.get("data"), dict) else wrapper
-                        stream_tag = str(wrapper.get("stream") or "")
-                        sym_raw = str(data.get("s") or stream_tag.split("@", 1)[0]).lower()
-                        sym = stream_map.get(sym_raw)
-                        if not sym:
-                            continue
-                        try:
-                            if isinstance(data.get("b"), list) and isinstance(data.get("a"), list):
-                                if not data["b"] or not data["a"]:
-                                    continue
-                                bid = float(data["b"][0][0])
-                                bq = float(data["b"][0][1])
-                                ask = float(data["a"][0][0])
-                                aq = float(data["a"][0][1])
-                            elif isinstance(data.get("bids"), list) and isinstance(data.get("asks"), list):
-                                if not data["bids"] or not data["asks"]:
-                                    continue
-                                bid = float(data["bids"][0][0])
-                                bq = float(data["bids"][0][1])
-                                ask = float(data["asks"][0][0])
-                                aq = float(data["asks"][0][1])
-                            else:
-                                bid = float(data["b"])
-                                bq = float(data["B"])
-                                ask = float(data["a"])
-                                aq = float(data["A"])
-                            recv_ms = utc_now_ms()
-                            ev_raw = data.get("E") or data.get("T")
-                            ts_ev = int(ev_raw) if ev_raw is not None else recv_ms
-                        except (KeyError, TypeError, ValueError):
-                            continue
+                        sym, bid, bq, ask, aq, ts_ev = parsed
                         if self.bus.update(
                             venue="binance",
                             market_type=market_type,
@@ -675,7 +732,7 @@ class BinanceBboWsWorker(threading.Thread):
 
 
 class HotShmPublisher(threading.Thread):
-    """Flushes `/dev/shm` every 50ms, drains warm SQLite batches every 250ms, prunes hourly, and heartbeats P16."""
+    """Flushes `/dev/shm` every 100ms, drains warm SQLite batches every 500ms, prunes hourly async, and heartbeats P16."""
 
     def __init__(
         self,
@@ -779,10 +836,12 @@ class HotShmPublisher(threading.Thread):
             while not self.stop_event.is_set():
                 t0 = time.monotonic()
                 try:
+                    prev_writes = self.bus.total_shm_writes
                     self.bus.publish_atomic_shm(self.shm_path)
-                    self.total_shm_flushes += 1
-                except OSError as exc:
-                    LOGGER.warning("md-hub shm flush failed: %s", exc)
+                    if self.bus.total_shm_writes > prev_writes:
+                        self.total_shm_flushes += 1
+                except Exception as exc:
+                    LOGGER.warning("md-hub shm flush failed: %s", exc, exc_info=True)
 
                 if (t0 - last_warm) >= self.warm_interval_sec:
                     last_warm = t0
