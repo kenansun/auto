@@ -94,10 +94,29 @@ class TestMdHubAndClient(unittest.TestCase):
             deleted = prune_old_bbo_ticks(db_path, keep_days=7.0, batch_size=1, now_ms=now_ms)
             self.assertEqual(deleted, 2)
 
+            # DEF-05: verify prune query uses idx_bbo_ts covering index (no full-table SCAN bbo_ticks)
+            import sqlite3
+            con = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True, timeout=5.0)
+            try:
+                plan = " ".join(
+                    str(r) for r in con.execute(
+                        "EXPLAIN QUERY PLAN SELECT id FROM bbo_ticks WHERE ts_ms < ? ORDER BY ts_ms ASC, id ASC LIMIT ?",
+                        (now_ms, 100),
+                    ).fetchall()
+                )
+            finally:
+                con.close()
+            self.assertIn("idx_bbo_ts", plan)
+            self.assertNotIn("SCAN bbo_ticks", plan)
+
+            # DEF-04: verify warm SQLite path applies OKX BTC ctVal=0.01 matching hot path
             client = MdHubClient(shm_path=Path(tmpdir) / "missing.json", db_path=db_path)
             rows = client.query_window("okx", "perp", "BTC", since_ms=old_ms - 1000)
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0].ts_event_ms, recent_ms)
+            self.assertAlmostEqual(rows[0].bid_qty_raw, 20.0)
+            self.assertAlmostEqual(rows[0].bid_qty_base, 0.2)
+            self.assertAlmostEqual(rows[0].bid_usd, 20_000.0)
 
     def test_watchdog_loopback_guard(self) -> None:
         self.assertEqual(validate_loopback_url("http://127.0.0.1:8794/api/v1/heartbeat"), "http://127.0.0.1:8794/api/v1/heartbeat")

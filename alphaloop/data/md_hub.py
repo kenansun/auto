@@ -205,12 +205,22 @@ class HotFrameBus:
             with self._lock:
                 self._record_reject_unlocked("INVALID_TS", now_mono)
             return False
+        avail_ms = utc_now_ms()
+        if (
+            ts_event_ms < 1_577_836_800_000
+            or ts_event_ms > 4_102_444_800_000
+            or ts_event_ms > avail_ms + 5000
+            or recv_ms < 1_577_836_800_000
+            or recv_ms > 4_102_444_800_000
+        ):
+            with self._lock:
+                self._record_reject_unlocked("INVALID_TS", now_mono)
+            return False
 
         v_norm = venue.strip().lower()
         sym_norm = symbol.strip().upper()
         bq_base = bid_qty_raw * ct_val
         aq_base = ask_qty_raw * ct_val
-        avail_ms = utc_now_ms()
         tick = CanonicalTick(
             venue=v_norm,
             market_type=market_type,
@@ -321,6 +331,7 @@ def prune_old_bbo_ticks(
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=15000;")
         conn.execute("PRAGMA journal_size_limit=67108864;")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_bbo_ts ON bbo_ticks (ts_ms, id);")
         for _ in range(max_batches):
             cur = conn.execute(
                 """
@@ -328,7 +339,7 @@ def prune_old_bbo_ticks(
                 WHERE id IN (
                     SELECT id FROM bbo_ticks
                     WHERE ts_ms < ?
-                    ORDER BY id ASC
+                    ORDER BY ts_ms ASC, id ASC
                     LIMIT ?
                 )
                 """,
@@ -606,11 +617,25 @@ class HotShmPublisher(threading.Thread):
         self.prune_interval_sec = max(60.0, float(prune_interval_sec))
         self.watchdog_url = validate_loopback_url(watchdog_url) if watchdog_url else None
         self.watchdog_feed_id = watchdog_feed_id
-        self._opener = urllib.request.build_opener(_NoRedirectHandler)
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler)
         self._hostname = socket.gethostname()
+        self._prune_lock = threading.Lock()
         self.total_shm_flushes = 0
         self.total_warm_saved = 0
         self.total_pruned = 0
+
+    def _run_prune_async(self) -> None:
+        if not self._prune_lock.acquire(blocking=False):
+            return
+        try:
+            deleted = prune_old_bbo_ticks(self.db_path, keep_days=self.prune_keep_days)
+            if deleted > 0:
+                self.total_pruned += deleted
+                LOGGER.info("md-hub pruned %d old bbo_ticks rows (>%.1fd)", deleted, self.prune_keep_days)
+        except Exception as exc:
+            LOGGER.warning("md-hub periodic prune failed: %s", exc)
+        finally:
+            self._prune_lock.release()
 
     def _send_heartbeat(self, snap: dict[str, Any]) -> None:
         if not self.watchdog_url:
@@ -618,7 +643,13 @@ class HotShmPublisher(threading.Thread):
         ticks = snap.get("ticks") if isinstance(snap.get("ticks"), dict) else {}
         if not ticks:
             return
-        newest_ev = max(int(t.get("ts_event_ms") or 0) for t in ticks.values() if isinstance(t, dict))
+        ws_events = [
+            int(t.get("ts_event_ms") or 0)
+            for k, t in ticks.items()
+            if isinstance(t, dict) and (k.startswith("binance:") or k.startswith("okx:"))
+        ]
+        all_events = [int(t.get("ts_event_ms") or 0) for t in ticks.values() if isinstance(t, dict)]
+        newest_ev = max(ws_events) if ws_events else (max(all_events) if all_events else 0)
         now_ms = utc_now_ms()
         if newest_ev <= 0 or (now_ms - newest_ev) > 30_000:
             return
@@ -630,6 +661,10 @@ class HotShmPublisher(threading.Thread):
                 "client_time_ms": now_ms,
                 "seq": self.total_shm_flushes,
                 "status": "HEALTHY",
+                "metrics": {
+                    "status": "HEALTHY",
+                    "tick_count": len(ticks),
+                },
             },
             allow_nan=False,
         ).encode("utf-8")
@@ -680,13 +715,7 @@ class HotShmPublisher(threading.Thread):
 
                 if self.prune_keep_days > 0 and (t0 - last_prune) >= self.prune_interval_sec:
                     last_prune = t0
-                    try:
-                        deleted = prune_old_bbo_ticks(self.db_path, keep_days=self.prune_keep_days)
-                        if deleted > 0:
-                            self.total_pruned += deleted
-                            LOGGER.info("md-hub pruned %d old bbo_ticks rows (>%.1fd)", deleted, self.prune_keep_days)
-                    except Exception as exc:
-                        LOGGER.warning("md-hub periodic prune failed: %s", exc)
+                    threading.Thread(target=self._run_prune_async, name="md-hub-pruner", daemon=True).start()
 
                 sleep_s = max(0.005, self.shm_interval_sec - (time.monotonic() - t0))
                 self.stop_event.wait(timeout=sleep_s)

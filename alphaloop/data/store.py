@@ -92,6 +92,12 @@ class MarketDataStore:
             )
             self.conn.execute(
                 """
+                CREATE INDEX IF NOT EXISTS idx_bbo_ts
+                ON bbo_ticks (ts_ms, id);
+                """
+            )
+            self.conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS dq_certificates (
                     cert_id TEXT PRIMARY KEY,
                     created_ts_ms INTEGER NOT NULL,
@@ -221,7 +227,7 @@ class MarketDataStore:
                     report.tier,
                     report.passed_count,
                     report.total_count,
-                    json.dumps(report.to_dict(), sort_keys=True),
+                    json.dumps(report.to_dict(), sort_keys=True, allow_nan=False),
                 ),
             )
 
@@ -229,7 +235,7 @@ class MarketDataStore:
         with transaction(self.conn):
             self.conn.execute(
                 "INSERT INTO live_snapshots (captured_ts_ms, venue, payload_json) VALUES (?, ?, ?)",
-                (utc_now_ms(), venue, json.dumps(payload, separators=(",", ":"))),
+                (utc_now_ms(), venue, json.dumps(payload, separators=(",", ":"), allow_nan=False)),
             )
 
     def load_funding(

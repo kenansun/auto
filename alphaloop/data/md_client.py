@@ -25,6 +25,38 @@ FreshStatus = Literal["OK", "STALE", "CROSSED", "MISSING"]
 DEFAULT_SHM_PATH = "/dev/shm/md_hub/latest.json"
 DEFAULT_DB_PATH = "/mnt/backup_disk/alphaloop_data/market_data.sqlite"
 
+# Authoritative OKX USDT-margined SWAP contract face values (base units per 1 contract).
+# Used on the warm SQLite path when live `/dev/shm` metadata is unavailable.
+DEFAULT_OKX_SWAP_CT_VAL: dict[str, float] = {
+    "BTC": 0.01,
+    "ETH": 0.1,
+    "SOL": 1.0,
+    "XRP": 100.0,
+    "DOGE": 1000.0,
+    "ADA": 100.0,
+    "AVAX": 1.0,
+    "LINK": 1.0,
+    "DOT": 1.0,
+    "LTC": 1.0,
+    "BCH": 0.1,
+    "ARB": 10.0,
+    "OP": 1.0,
+    "SUI": 1.0,
+    "APT": 1.0,
+    "NEAR": 1.0,
+    "UNI": 1.0,
+    "AAVE": 0.1,
+    "TRX": 1000.0,
+    "TON": 1.0,
+    "WIF": 1.0,
+    "PAXG": 0.01,
+    "HYPE": 0.1,
+}
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"NON_STANDARD_JSON_CONSTANT:{token}")
+
 
 def make_tick_key(venue: str, market_type: str, symbol: str) -> str:
     """Canonical composite key: `<venue>:<market_type>:<SYMBOL>`."""
@@ -134,40 +166,36 @@ class MdHubClient:
         self,
         shm_path: str | Path = DEFAULT_SHM_PATH,
         db_path: str | Path = DEFAULT_DB_PATH,
+        ct_val_map: dict[str, float] | None = None,
     ) -> None:
         self.shm_path = Path(shm_path)
         self.db_path = Path(db_path)
+        self._ct_val_map: dict[str, float] = dict(DEFAULT_OKX_SWAP_CT_VAL)
+        if ct_val_map:
+            for k, v in ct_val_map.items():
+                if math.isfinite(float(v)) and float(v) > 0.0:
+                    self._ct_val_map[k.strip().upper()] = float(v)
 
     def _read_shm_payload(self) -> dict[str, Any] | None:
         if not self.shm_path.is_file():
             return None
         try:
             raw = self.shm_path.read_text(encoding="utf-8")
-            data = json.loads(raw)
+            data = json.loads(raw, parse_constant=_reject_json_constant)
         except (OSError, ValueError) as exc:
             LOGGER.warning("md-hub shm read failed (%s): %s", self.shm_path, exc)
             return None
         return data if isinstance(data, dict) else None
 
-    def get_latest(
+    def _parse_shm_row(
         self,
         venue: str,
         market_type: MarketType,
         symbol: str,
-        max_age_ms: int = 1000,
-        now_ms: int | None = None,
+        row: dict[str, Any],
+        max_age_ms: int,
+        cur_ms: int,
     ) -> CanonicalTick:
-        """Hot path (<0.5ms): read atomic `/dev/shm` snapshot with strict fail-closed staleness check."""
-        payload = self._read_shm_payload()
-        if payload is None:
-            return _missing_tick(venue, market_type, symbol)
-        ticks_map = payload.get("ticks")
-        if not isinstance(ticks_map, dict):
-            return _missing_tick(venue, market_type, symbol)
-        key = make_tick_key(venue, market_type, symbol)
-        row = ticks_map.get(key)
-        if not isinstance(row, dict):
-            return _missing_tick(venue, market_type, symbol)
         try:
             bid = float(row["bid"])
             ask = float(row["ask"])
@@ -203,7 +231,6 @@ class MdHubClient:
                 provenance=str(row.get("provenance") or "L1_RAW_LIVE"),
             )
 
-        cur_ms = now_ms if now_ms is not None else int(time.time() * 1000)
         recv_age = cur_ms - ts_recv
         ev_age = cur_ms - ts_ev
         status: FreshStatus = "OK"
@@ -229,8 +256,30 @@ class MdHubClient:
             provenance=str(row.get("provenance") or "L1_RAW_LIVE"),
         )
 
+    def get_latest(
+        self,
+        venue: str,
+        market_type: MarketType,
+        symbol: str,
+        max_age_ms: int = 1000,
+        now_ms: int | None = None,
+    ) -> CanonicalTick:
+        """Hot path (<0.5ms): read atomic `/dev/shm` snapshot with strict fail-closed staleness check."""
+        payload = self._read_shm_payload()
+        if payload is None:
+            return _missing_tick(venue, market_type, symbol)
+        ticks_map = payload.get("ticks")
+        if not isinstance(ticks_map, dict):
+            return _missing_tick(venue, market_type, symbol)
+        key = make_tick_key(venue, market_type, symbol)
+        row = ticks_map.get(key)
+        if not isinstance(row, dict):
+            return _missing_tick(venue, market_type, symbol)
+        cur_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+        return self._parse_shm_row(venue, market_type, symbol, row, max_age_ms=max_age_ms, cur_ms=cur_ms)
+
     def get_all_latest(self, max_age_ms: int = 5000, now_ms: int | None = None) -> dict[str, CanonicalTick]:
-        """Return all ticks from the hot `/dev/shm` snapshot."""
+        """Return all ticks from a single atomic read of the hot `/dev/shm` snapshot."""
         payload = self._read_shm_payload()
         if payload is None or not isinstance(payload.get("ticks"), dict):
             return {}
@@ -244,8 +293,31 @@ class MdHubClient:
             mt: MarketType = "spot" if mt_raw == "spot" else "perp"
             sym = str(row.get("symbol") or "").strip().upper()
             if v and sym:
-                out[key] = self.get_latest(v, mt, sym, max_age_ms=max_age_ms, now_ms=cur_ms)
+                out[key] = self._parse_shm_row(v, mt, sym, row, max_age_ms=max_age_ms, cur_ms=cur_ms)
         return out
+
+    def _resolve_warm_ct_val(self, venue: str, market_type: MarketType, symbol: str) -> float:
+        """Resolve contract-to-base multiplier for warm SQLite rows (matching hot-path units)."""
+        v_norm = venue.strip().lower()
+        if v_norm != "okx" or market_type != "perp":
+            return 1.0
+        sym_norm = symbol.strip().upper()
+        # 1. Prefer live `/dev/shm` ratio if available (authoritative OKX instruments metadata)
+        payload = self._read_shm_payload()
+        if payload is not None and isinstance(payload.get("ticks"), dict):
+            row = payload["ticks"].get(make_tick_key("okx", "perp", sym_norm))
+            if isinstance(row, dict):
+                try:
+                    raw_q = float(row.get("bid_qty_raw") or 0.0)
+                    base_q = float(row.get("bid_qty_base") or 0.0)
+                    if raw_q > 0.0 and base_q > 0.0 and math.isfinite(base_q / raw_q):
+                        return base_q / raw_q
+                except (TypeError, ValueError, ZeroDivisionError) as exc:
+                    LOGGER.debug("md-hub shm ctVal ratio fallback for %s: %s", sym_norm, exc)
+        # 2. Fallback to authoritative OKX SWAP ctVal table
+        if sym_norm in self._ct_val_map:
+            return self._ct_val_map[sym_norm]
+        return 1.0
 
     def query_window(
         self,
@@ -296,6 +368,7 @@ class MdHubClient:
             if conn is not None:
                 conn.close()
 
+        ct_val = self._resolve_warm_ct_val(v_norm, market_type, sym_norm)
         out: list[CanonicalTick] = []
         for _v, s, ts_ms, bid, ask, bq, aq, _lat, prov in rows:
             try:
@@ -308,6 +381,8 @@ class MdHubClient:
                 continue
             if not _is_valid_finite_quote(bf, af, bqf, aqf):
                 continue
+            bq_base = bqf * ct_val
+            aq_base = aqf * ct_val
             out.append(
                 CanonicalTick(
                     venue=v_norm,
@@ -317,10 +392,10 @@ class MdHubClient:
                     ask=af,
                     bid_qty_raw=bqf,
                     ask_qty_raw=aqf,
-                    bid_qty_base=bqf,
-                    ask_qty_base=aqf,
-                    bid_usd=bf * bqf,
-                    ask_usd=af * aqf,
+                    bid_qty_base=bq_base,
+                    ask_qty_base=aq_base,
+                    bid_usd=bf * bq_base,
+                    ask_usd=af * aq_base,
                     ts_event_ms=tsi,
                     ts_recv_ms=tsi,
                     ts_avail_ms=tsi,
