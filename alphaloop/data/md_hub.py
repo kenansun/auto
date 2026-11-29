@@ -453,7 +453,13 @@ class OkxBboWsWorker(threading.Thread):
                     close_timeout=5,
                     max_queue=512,
                 ) as ws:
-                    sub_args = [{"channel": "bbo-tbt", "instId": inst} for inst in sorted(inst_map)]
+                    sub_args = [
+                        {
+                            "channel": "bbo-tbt" if inst_map.get(inst) == "BTC" else "books5",
+                            "instId": inst,
+                        }
+                        for inst in sorted(inst_map)
+                    ]
                     await ws.send(json.dumps({"op": "subscribe", "args": sub_args}, allow_nan=False))
                     backoff = 1.0
                     self.bus.set_venue_online("okx_perp", True)
@@ -572,7 +578,13 @@ class BinanceBboWsWorker(threading.Thread):
     ) -> None:
         if not stream_map:
             return
-        url = base_url + "/".join(f"{s}@bookTicker" for s in sorted(stream_map))
+        # Use server-side 100ms conflated top-5 book (`@depth5@100ms`) for high-frequency perp/BTC streams
+        # to eliminate unthrottled 1500+ msg/s Python WS decode overhead while keeping <=100ms latency.
+        stream_names = [
+            f"{s}@bookTicker" if (market_type == "spot" and s == "usdcusdt") else f"{s}@depth5@100ms"
+            for s in sorted(stream_map)
+        ]
+        url = base_url + "/".join(stream_names)
         backoff = 1.0
         LOGGER.info("Binance %s WS starting (%d streams)", market_type, len(stream_map))
         while not self.stop_event.is_set():
@@ -602,15 +614,31 @@ class BinanceBboWsWorker(threading.Thread):
                         if not isinstance(wrapper, dict):
                             continue
                         data = wrapper.get("data") if isinstance(wrapper.get("data"), dict) else wrapper
-                        sym_raw = str(data.get("s") or "").lower()
+                        stream_tag = str(wrapper.get("stream") or "")
+                        sym_raw = str(data.get("s") or stream_tag.split("@", 1)[0]).lower()
                         sym = stream_map.get(sym_raw)
                         if not sym:
                             continue
                         try:
-                            bid = float(data["b"])
-                            bq = float(data["B"])
-                            ask = float(data["a"])
-                            aq = float(data["A"])
+                            if isinstance(data.get("b"), list) and isinstance(data.get("a"), list):
+                                if not data["b"] or not data["a"]:
+                                    continue
+                                bid = float(data["b"][0][0])
+                                bq = float(data["b"][0][1])
+                                ask = float(data["a"][0][0])
+                                aq = float(data["a"][0][1])
+                            elif isinstance(data.get("bids"), list) and isinstance(data.get("asks"), list):
+                                if not data["bids"] or not data["asks"]:
+                                    continue
+                                bid = float(data["bids"][0][0])
+                                bq = float(data["bids"][0][1])
+                                ask = float(data["asks"][0][0])
+                                aq = float(data["asks"][0][1])
+                            else:
+                                bid = float(data["b"])
+                                bq = float(data["B"])
+                                ask = float(data["a"])
+                                aq = float(data["A"])
                             recv_ms = utc_now_ms()
                             ev_raw = data.get("E") or data.get("T")
                             ts_ev = int(ev_raw) if ev_raw is not None else recv_ms
