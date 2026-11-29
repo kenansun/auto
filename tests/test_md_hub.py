@@ -76,6 +76,25 @@ class TestMdHubAndClient(unittest.TestCase):
             self.assertTrue(health.venues_online.get("okx_perp"))
             self.assertEqual(health.tick_count, 1)
 
+            # Incremental dirty-fragment update: second symbol added + first symbol preserved
+            self.assertTrue(
+                bus.update(
+                    venue="binance",
+                    market_type="spot",
+                    symbol="USDCUSDT",
+                    bid=1.0001,
+                    ask=1.0002,
+                    bid_qty_raw=1000.0,
+                    ask_qty_raw=1000.0,
+                    ts_event_ms=now_ms,
+                    ts_recv_ms=now_ms,
+                )
+            )
+            self.assertEqual(bus.publish_atomic_shm(shm_path, now_ms=now_ms + 100), 2)
+            all_ticks = client.get_all_latest(max_age_ms=5000, now_ms=now_ms + 100)
+            self.assertEqual(set(all_ticks.keys()), {"okx:perp:BTC", "binance:spot:USDCUSDT"})
+            self.assertAlmostEqual(all_ticks["binance:spot:USDCUSDT"].bid, 1.0001)
+
     def test_warm_query_and_batched_7d_pruning(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "market_data.sqlite"

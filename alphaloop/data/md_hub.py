@@ -139,6 +139,10 @@ class HotFrameBus:
     def __init__(self, fast_symbols: frozenset[str] = DEFAULT_FAST_SYMBOLS) -> None:
         self._lock = threading.Lock()
         self._ticks: dict[str, CanonicalTick] = {}
+        self._dirty_keys: set[str] = set()
+        self._tick_json_fragments: dict[str, str] = {}
+        self._last_published_mono: float = 0.0
+        self._health_dirty: bool = True
         self._venues_online: dict[str, bool] = {}
         self._rejects: deque[tuple[float, str]] = deque(maxlen=10_000)
         self._warm_queue: queue.Queue[BBOTick] = queue.Queue(maxsize=4096)
@@ -148,6 +152,7 @@ class HotFrameBus:
     def set_venue_online(self, venue_key: str, online: bool) -> None:
         with self._lock:
             self._venues_online[venue_key] = bool(online)
+            self._health_dirty = True
 
     def _record_reject_unlocked(self, reason: str, now_mono: float) -> None:
         self._rejects.append((now_mono, reason))
@@ -244,6 +249,7 @@ class HotFrameBus:
         should_enqueue = False
         with self._lock:
             self._ticks[key] = tick
+            self._dirty_keys.add(key)
             if enqueue_warm:
                 min_gap = warm_fast_sec if sym_norm in self.fast_symbols else warm_alt_sec
                 if (now_mono - self._last_warm_mono.get(key, 0.0)) >= min_gap:
@@ -298,17 +304,67 @@ class HotFrameBus:
             "ticks": ticks_out,
         }
 
-    def publish_atomic_shm(self, shm_path: str | Path = DEFAULT_SHM_PATH, now_ms: int | None = None) -> int:
-        """Atomically write `/dev/shm/md_hub/latest.json` with `0644` perms and `allow_nan=False`."""
+    def publish_atomic_shm(
+        self,
+        shm_path: str | Path = DEFAULT_SHM_PATH,
+        now_ms: int | None = None,
+        force: bool = False,
+    ) -> int:
+        """Atomically write `/dev/shm/md_hub/latest.json` using incremental dirty-tick JSON fragments.
+
+        Only ticks modified since the previous flush are re-serialized (outside `self._lock`),
+        avoiding redundant `to_dict()` + full-table `json.dumps()` overhead on static symbols.
+        """
+        ts_now = now_ms if now_ms is not None else utc_now_ms()
+        now_mono = time.monotonic()
+        with self._lock:
+            dirty_batch = {k: self._ticks[k] for k in self._dirty_keys if k in self._ticks}
+            self._dirty_keys.clear()
+            venues_out = dict(self._venues_online)
+            rejects_out = self._prune_rejects_unlocked(now_mono)
+            total_ticks = len(self._ticks)
+            health_dirty = self._health_dirty
+            self._health_dirty = False
+
+        if (
+            not force
+            and not dirty_batch
+            and not health_dirty
+            and self._last_published_mono > 0.0
+            and (now_mono - self._last_published_mono) < 0.5
+        ):
+            return total_ticks
+
+        for k, tick in dirty_batch.items():
+            k_json = json.dumps(k, allow_nan=False)
+            v_json = json.dumps(tick.to_dict(), separators=(",", ":"), allow_nan=False)
+            self._tick_json_fragments[k] = f"{k_json}:{v_json}"
+
+        header_json = json.dumps(
+            {
+                "schema_version": 1,
+                "service": "gcp_md_hub_shm",
+                "ts_ms": ts_now,
+                "health": {
+                    "venues_online": venues_out,
+                    "reject_counts_1m": rejects_out,
+                    "tick_count": len(self._tick_json_fragments),
+                },
+            },
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        ticks_body = ",".join(self._tick_json_fragments.values())
+        encoded = f'{header_json[:-1]},"ticks":{{{ticks_body}}}}}'.encode("utf-8")
+
         target = Path(shm_path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        payload = self.snapshot_dict(now_ms=now_ms)
-        encoded = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
         tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
         tmp.write_bytes(encoded)
         os.chmod(tmp, 0o644)
         os.replace(tmp, target)
-        return len(payload["ticks"])
+        self._last_published_mono = now_mono
+        return len(self._tick_json_fragments)
 
 
 def prune_old_bbo_ticks(
@@ -599,8 +655,8 @@ class HotShmPublisher(threading.Thread):
         db_path: str | Path,
         shm_path: str | Path = DEFAULT_SHM_PATH,
         stop_event: threading.Event | None = None,
-        shm_interval_sec: float = 0.05,
-        warm_interval_sec: float = 0.25,
+        shm_interval_sec: float = 0.10,
+        warm_interval_sec: float = 0.50,
         prune_keep_days: float = 7.0,
         prune_interval_sec: float = 3600.0,
         watchdog_url: str | None = "http://127.0.0.1:8794/api/v1/heartbeat",
