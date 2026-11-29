@@ -58,6 +58,7 @@ OKX_CT_VAL_FALLBACKS: dict[str, float] = {
 }
 
 DEFAULT_FAST_SYMBOLS: frozenset[str] = frozenset({"BTC", "ETH", "SOL", "USDCUSDT"})
+DEFAULT_BINANCE_PERP_SYMBOLS: tuple[str, ...] = ("BTC", "ETH", "SOL", "XRP", "DOGE", "LINK", "AVAX", "PAXG")
 DEFAULT_SPOT_SYMBOLS: tuple[str, ...] = ("USDCUSDT", "BTCUSDT")
 
 
@@ -485,7 +486,9 @@ class BinanceBboWsWorker(threading.Thread):
             self.bus.set_venue_online("binance_spot", False)
 
     async def _run_all(self) -> None:
-        perp_map = discover_binance_um_symbols(self.perp_symbols)
+        core_set = set(DEFAULT_BINANCE_PERP_SYMBOLS)
+        selected_perp = [s for s in self.perp_symbols if s.upper() in core_set] or list(DEFAULT_BINANCE_PERP_SYMBOLS)
+        perp_map = discover_binance_um_symbols(selected_perp)
         spot_map = {s.lower(): ("BTC" if s.upper() == "BTCUSDT" else s.upper()) for s in self.spot_symbols}
         tasks = [
             asyncio.create_task(self._stream_loop("perp", BINANCE_UM_WS_BASE, perp_map, "binance_perp")),
@@ -509,19 +512,21 @@ class BinanceBboWsWorker(threading.Thread):
             try:
                 async with websockets.connect(
                     url,
-                    ping_interval=20,
-                    ping_timeout=15,
+                    ping_interval=None,
                     open_timeout=10,
                     close_timeout=5,
-                    max_queue=1024,
+                    max_queue=4096,
                 ) as ws:
                     backoff = 1.0
                     self.bus.set_venue_online(venue_key, True)
                     LOGGER.info("Binance %s WS connected (%d streams)", market_type, len(stream_map))
                     while not self.stop_event.is_set():
                         try:
-                            raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                            raw = await asyncio.wait_for(ws.recv(), timeout=15.0)
                         except asyncio.TimeoutError:
+                            # Liveness probe when quiet; reconnect on broken socket
+                            pong_waiter = await ws.ping()
+                            await asyncio.wait_for(pong_waiter, timeout=5.0)
                             continue
                         try:
                             wrapper = json.loads(raw)
